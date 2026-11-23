@@ -11,6 +11,9 @@ from .operation_diagnostics import diagnostic_scope, MAX_EVENTS
 
 
 TARGET = "pending approval"
+# A watched booking in one of these states can no longer reach the target.
+# FBS's own edit also leaves the old reference Cancelled under a new one.
+CLOSED = {"cancelled", "canceled", "rejected", "withdrawn"}
 
 
 def observation(listing, reference):
@@ -121,6 +124,13 @@ async def run_watch(service, job, payload):
                         job.status, job.stage = (
                             "succeeded",
                             "Pending Approval observed; notify the user",
+                        )
+                        return
+                    if normalized in CLOSED:
+                        result["outcome"] = "booking_closed"
+                        job.status, job.stage = (
+                            "succeeded",
+                            "The booking is no longer active; if it was amended, watch its new reference_number",
                         )
                         return
             except asyncio.TimeoutError:

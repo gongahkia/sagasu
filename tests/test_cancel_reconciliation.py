@@ -541,8 +541,9 @@ class ReconcileOperationSettleTests(ServiceCase):
         )
 
     async def test_non_cancel_kinds_send_no_settled_flag(self):
-        # approve_task gets the flag too, for its own "not_approved" rule.
-        for kind in ("book", "amend"):
+        # approve_task gets the flag too, for its own "not_approved" rule, and
+        # amend for "not_amended" (tests/test_amend_reconciliation.py).
+        for kind in ("book",):
             with self.subTest(kind=kind):
                 operation_id = "op-" + kind
                 self.service.jobs[operation_id] = Job(

@@ -39,6 +39,7 @@ SUMMARY_KEYS = {
 RESULT_KEYS = {
     "status",
     "reference_number",
+    "replaced_reference_number",  # FBS's edit gave the booking a new reference
     "fbs_status",
     "task_status",
     "booking_status_verified",
@@ -172,14 +173,18 @@ class ActionJournal:
             from .reconciliation import identity
 
             wanted = identity(job.kind, summary)
+            # An amendment also waits for an unresolved cancel of its booking.
+            kinds = ("amend", "cancel") if job.kind == "amend" else (job.kind,)
             for row in db.execute(
-                "SELECT * FROM actions WHERE kind=? AND status IN ('queued','running','outcome_unknown')",
-                (job.kind,),
+                "SELECT * FROM actions WHERE kind IN (%s) AND status IN ('queued','running','outcome_unknown')"
+                % ",".join("?" * len(kinds)),
+                kinds,
             ).fetchall():
                 previous = self._with_reconciliation(db, self._record(row))
                 if (
                     wanted is not None
-                    and identity(job.kind, previous["summary"]) == wanted
+                    and (identity(previous["kind"], previous["summary"]) or ())[1:]
+                    == wanted[1:]
                 ):
                     # Even verified reconciliation must not race an active write.
                     if previous["status"] != "outcome_unknown" or not (
@@ -289,6 +294,7 @@ class ActionJournal:
             "cancelled",
             "not_cancelled",
             "not_approved",
+            "not_amended",
             "approved",
             "amended",
             "matching_booking_found",
@@ -310,6 +316,7 @@ class ActionJournal:
                 "source_complete",
                 "action_outcome_verified",
                 "booking_status_verified",
+                "replaced_reference_number",
             },
         )
         # A caller cannot assert verification for an absence or ambiguous match.
@@ -321,6 +328,7 @@ class ActionJournal:
                 "cancelled",
                 "not_cancelled",
                 "not_approved",
+                "not_amended",
                 "approved",
                 "amended",
             }
@@ -328,7 +336,7 @@ class ActionJournal:
         )
         # Only a verified "did not take effect" makes a retry safe.
         data["safe_to_retry"] = (
-            state in {"not_cancelled", "not_approved"}
+            state in {"not_cancelled", "not_approved", "not_amended"}
             and data["action_outcome_verified"]
             and result.get("safe_to_retry") is True
         )
@@ -338,13 +346,12 @@ class ActionJournal:
             ).fetchone()
             if not original:
                 raise JournalError("The original action history entry is unavailable.")
-            if (state, original[0]) in {
-                ("not_cancelled", "approve_task"),
-                ("not_approved", "cancel"),
-            } or (
-                state in {"not_cancelled", "not_approved"}
-                and original[0] not in {"cancel", "approve_task"}
-            ):
+            own_kind = {
+                "not_cancelled": "cancel",
+                "not_approved": "approve_task",
+                "not_amended": "amend",
+            }
+            if state in own_kind and original[0] != own_kind[state]:
                 # "Did not take effect" counts only for its own kind of action.
                 data["action_outcome_verified"] = data["safe_to_retry"] = False
             db.execute(

@@ -169,7 +169,7 @@ class AmendmentBrowserTests(unittest.IsolatedAsyncioTestCase):
         native = await read_amendment_options(self.fixture.client, "BK-TEST")
         self.assertTrue(native["available"])
         self.assertEqual(native["current"]["reference_number"], "BK-TEST")
-        self.assertIn("omits the reference", native["reference_binding"])
+        self.assertIn("names the reference it replaces", native["reference_binding"])
         self.assertEqual(self.fixture.actions, ["EDIT"])
         self.assertEqual(self.fixture.posts, 0)
         self.fixture.offered = False

@@ -155,11 +155,25 @@ class BookingWatchTests(unittest.IsolatedAsyncioTestCase):
             service.queue.release()
 
     async def test_all_other_statuses_keep_waiting_without_ready_signal(self):
-        for status in ("Confirmed", "Cancelled", "Rejected", "Withdrawn"):
+        for status in ("Confirmed", "Pending Confirmation"):
             _, job, backend = await self.run_watch([listing(status)], timeout=15)
             self.assertFalse(job.result["target_status_observed"])
             self.assertEqual(job.result["outcome"], "timed_out")
             self.assertEqual(backend.calls, ["bookings"])
+
+    async def test_a_closed_booking_ends_the_watch(self):
+        # Cancelled, Rejected or Withdrawn can never become Pending Approval.
+        # FBS's own edit also leaves the old reference Cancelled under a new
+        # one, so the watch ends and says to watch the new reference.
+        for status in ("Cancelled", "Canceled", "Rejected", "Withdrawn"):
+            with self.subTest(status=status):
+                _, job, backend = await self.run_watch([listing(status)], timeout=15)
+                self.assertFalse(job.result["target_status_observed"])
+                self.assertEqual(job.result["outcome"], "booking_closed")
+                self.assertEqual(job.result["last_observed_status"], status)
+                self.assertEqual(job.status, "succeeded")
+                self.assertIn("new reference_number", job.stage)
+                self.assertEqual(backend.calls, ["bookings"])
 
     async def test_progress_duplicate_cancellation_and_queue_release(self):
         backend = Backend(listing())
