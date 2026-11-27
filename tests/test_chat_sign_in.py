@@ -262,11 +262,38 @@ class NumberInChatTests(ChatSignInCase):
         self.assertTrue(self.store.summary()["verified"])
         self.assertIsNone(self.store.held())
 
+    async def test_the_agent_keeps_waiting_in_the_same_turn(self):
+        # The person approves on the phone and types nothing: the agent shows
+        # the number, keeps calling wait_operation and gets the finished job.
+        operation_id = self.remote()
+        await self.until_asked()
+        sign_in = (await self.wait(operation_id))["sign_in"]
+        self.assertIn("carry on by myself", sign_in["tell_user"])
+        self.assertIn("same turn", sign_in["agent_action"])
+        self.assertIn("without waiting", sign_in["agent_action"])
+        self.assertNotIn(
+            "Send tell_user to the user now and end your turn", sign_in["agent_action"]
+        )
+        waits = []
+        for _ in range(3):  # back-to-back waits, as an agent would loop
+            task = asyncio.create_task(self.wait(operation_id, 1))
+            if len(waits) == 1:
+                await asyncio.sleep(0.2)
+                self.backend.answer.set_result("signed_in")
+            view = await asyncio.wait_for(task, 5)
+            waits.append(view["status"])
+            if view["status"] == "succeeded":
+                break
+        self.assertEqual(waits[-1], "succeeded")
+        self.assertEqual(waits[0], "awaiting_mfa")  # no new number in between
+        self.assertNotIn("sign_in", view)
+        self.assertEqual(len(self.ledger()["starts"]), 1)
+
     async def test_a_second_wait_blocks_until_a_new_number_or_the_end(self):
         operation_id = self.remote()
         await self.until_asked()
         self.assertEqual((await self.wait(operation_id))["sign_in"]["number"], NUMBER)
-        # The person has the number; the agent waits after they reply "done".
+        # The person has the number; the agent keeps waiting (or waits after "done").
         second = asyncio.create_task(self.wait(operation_id, 5))
         await asyncio.sleep(0.1)
         self.assertFalse(second.done())
@@ -641,6 +668,9 @@ class ChatSignInToolTests(ChatSignInCase):
             self.assertEqual(tools, plain | {"login"})
             self.assertNotIn("authentication_status", tools)
             self.assertIn("SMU SIGN-IN HAPPENS IN THIS CHAT", client.instructions)
+            # Keep waiting in the same turn; "done" only as a fallback.
+            self.assertIn("in the same turn", client.instructions)
+            self.assertNotIn("and end your turn", client.instructions)
             started = time.monotonic()
             view = (await client.call_tool("login", {})).structured_content
             self.assertLess(time.monotonic() - started, 10)

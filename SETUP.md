@@ -367,8 +367,9 @@ it again. Some apps keep the tool list from when the connector was first added.
    in your browser and save your SMU email and password on your copy's own
    page. Then approve the sign-in in Microsoft Authenticator.
 2. After that, when SMU asks again, your agent signs in for you and shows a
-   number in the chat. Enter it in Authenticator within about three minutes
-   and reply "done".
+   number in the chat. Enter it in Authenticator within about three minutes;
+   your agent carries on by itself once you approve. (If your app only shows
+   the number after the agent stops, reply "done" instead.)
 3. If you missed the number, ask your agent to sign you in again (the `login`
    tool) for a fresh one. Sagasu sends nothing else to your phone until you ask.
 
@@ -381,7 +382,8 @@ Sagasu is already connected as a hosted MCP server; do not install anything.
 Verify it without booking or changing any saved data: call server_status with
 {}, then session_status with {} and poll that operation with wait_operation
 until it is terminal. If the result has a sign_in field, give me its number
-and words, end your turn, and continue after I reply "done". If it reports
+and words, then keep waiting on that operation in the same turn until I approve
+it on my phone. If it reports
 sign_in_setup_needed, give me the sign_in_url to open myself; never open it
 yourself and never ask for my password. Report the server's readiness and
 whether my SMU session is valid.
