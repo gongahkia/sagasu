@@ -488,8 +488,11 @@ def parse_event_title(title: str) -> TimeSlot | None:
     booked = re.search(r"Booking Time:\s*(\d{2}:\d{2})-(\d{2}:\d{2})", title)
     if booked:
         return TimeSlot(booked.group(1), booked.group(2), "booked", title)
+    # FBS writes "(not available)" for closed hours and "(closed)" for a room
+    # closed all day, e.g. "(00:00-00:00) (closed)" spanning midnight to
+    # midnight (seen live on 27 Nov 2026). Both mean the room cannot be booked.
     unavailable = re.search(
-        r"\((\d{2}:\d{2})-(\d{2}:\d{2})\)\s*\(not available\)",
+        r"\((\d{2}:\d{2})-(\d{2}:\d{2})\)\s*\((?:not available|closed)\)",
         title,
         re.IGNORECASE,
     )
@@ -1965,6 +1968,7 @@ class FBSClient:
         expected_date = datetime.strptime(request.search.date, "%d-%b-%Y").strftime(
             "%d-%b-%Y"
         )
+        paged = False
         for _ in range(30):
             frame_content = self.page.frame(name="frameContent")
             if frame_content:
@@ -1972,7 +1976,8 @@ class FBSClient:
                     "div#GridViewBooking_content table tbody tr.row"
                 )
                 try:
-                    for row in await rows.all():
+                    listed = await rows.all()
+                    for row in listed:
                         cells = await row.locator("td").all()
                         if len(cells) < 9:
                             continue
@@ -1995,14 +2000,73 @@ class FBSClient:
                                 ).strip(),
                                 "fbs_status": (await cells[8].inner_text()).strip(),
                             }
+                    # The new booking can sort onto a later page (seen live on
+                    # 27 Nov 2026 with 14 bookings): read every page instead.
+                    summary = frame_content.locator("#GridViewBooking")
+                    total = re.search(
+                        r"(\d+)\s+ITEM\(S\)\s+TOTAL",
+                        await summary.inner_text() if await summary.count() else "",
+                        re.I,
+                    )
+                    if listed and total and int(total[1]) > len(listed):
+                        paged = True
+                        break
                 except Exception:
                     # The content iframe can be replaced while My Bookings loads.
                     pass
             await self.page.wait_for_timeout(1000)
+        if paged:
+            found = await self._find_booking_in_all_pages(request)
+            if found is not None:
+                return found
         raise FBSError(
             "FBS submission outcome could not be verified in My Bookings; "
             "check FBS before retrying to avoid a duplicate booking"
         )
+
+    async def _find_booking_in_all_pages(self, request: BookingRequest) -> dict | None:
+        """The one live booking of this room and time across all My Bookings pages."""
+        from .booking_details import booking_window
+        from .fbs_account import read_bookings
+
+        wanted = {
+            "date": datetime.strptime(request.search.date, "%d-%b-%Y").strftime(
+                "%d-%b-%Y"
+            ),
+            "start_time": request.search.start_time,
+            "end_time": request.search.end_time,
+        }
+        for attempt in range(3):
+            if attempt:
+                await self.page.wait_for_timeout(2000)
+            listing = await read_bookings(self)
+            if listing.get("complete") is not True:
+                continue
+            matches = []
+            for row in listing["bookings"]:
+                status = " ".join(str(row.get("fbs_status") or "").split()).casefold()
+                if status in {"cancelled", "canceled", "withdrawn", "rejected"}:
+                    continue
+                if str(row.get("room") or "").casefold() != request.room.casefold():
+                    continue
+                try:
+                    if booking_window(row) != wanted:
+                        continue
+                except ValueError:
+                    continue
+                matches.append(row)
+            if len(matches) == 1:
+                event("booking.verified", fbs_status=matches[0]["fbs_status"])
+                return {
+                    "status": "verified",
+                    "reference_number": matches[0]["reference_number"],
+                    "fbs_status": matches[0]["fbs_status"],
+                }
+            if len(matches) > 1:
+                # Another live booking of the same room and time: this one
+                # cannot be told apart, so the outcome stays unknown.
+                return None
+        return None
 
     @observed_step("search.date")
     async def _set_date(self, frame: Frame, target_value: str) -> None:
