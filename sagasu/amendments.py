@@ -233,6 +233,9 @@ def prepare_amendment(options, changes, key, *, now=None):
     require_target(payload, now=now)
     payload["verification_fields"] = ",".join(sorted(changed))
     payload["verification_digest"] = verification_digest(key, changed)
+    payload["original_verification_digest"] = verification_digest(
+        key, {field: expected[field] for field in changed}
+    )
     return payload
 
 

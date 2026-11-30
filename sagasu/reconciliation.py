@@ -207,10 +207,17 @@ async def reconcile(client, payload):
             and live_status(normalized)
             and not replacement_rows(listing, known_ref, summary)
             and isinstance(key, bytes)
-            and not matches_digest(key, summary, observed_values(details))
+            and matches_digest(
+                key,
+                {
+                    **summary,
+                    "verification_digest": summary.get("original_verification_digest"),
+                },
+                observed_values(details),
+            )
         ):
             # A saved FBS edit cancels the old reference at once. Still live,
-            # unchanged and without the amended values well after the attempt,
+            # with its original changed-field values well after the attempt,
             # it was not amended.
             return evidence(
                 "not_amended",

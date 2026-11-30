@@ -1977,6 +1977,17 @@ class FBSClient:
                 )
                 try:
                     listed = await rows.all()
+                    # The new booking can sort onto a later page (seen live on
+                    # 27 Nov 2026 with 14 bookings): read every page instead.
+                    summary = frame_content.locator("#GridViewBooking")
+                    total = re.search(
+                        r"(\d+)\s+ITEM\(S\)\s+TOTAL",
+                        await summary.inner_text() if await summary.count() else "",
+                        re.I,
+                    )
+                    if listed and total and int(total[1]) > len(listed):
+                        paged = True
+                        break
                     for row in listed:
                         cells = await row.locator("td").all()
                         if len(cells) < 9:
@@ -2000,17 +2011,6 @@ class FBSClient:
                                 ).strip(),
                                 "fbs_status": (await cells[8].inner_text()).strip(),
                             }
-                    # The new booking can sort onto a later page (seen live on
-                    # 27 Nov 2026 with 14 bookings): read every page instead.
-                    summary = frame_content.locator("#GridViewBooking")
-                    total = re.search(
-                        r"(\d+)\s+ITEM\(S\)\s+TOTAL",
-                        await summary.inner_text() if await summary.count() else "",
-                        re.I,
-                    )
-                    if listed and total and int(total[1]) > len(listed):
-                        paged = True
-                        break
                 except Exception:
                     # The content iframe can be replaced while My Bookings loads.
                     pass
@@ -2026,6 +2026,7 @@ class FBSClient:
 
     async def _find_booking_in_all_pages(self, request: BookingRequest) -> dict | None:
         """The one live booking of this room and time across all My Bookings pages."""
+        from .amendments import live_status
         from .booking_details import booking_window
         from .fbs_account import read_bookings
 
@@ -2044,8 +2045,7 @@ class FBSClient:
                 continue
             matches = []
             for row in listing["bookings"]:
-                status = " ".join(str(row.get("fbs_status") or "").split()).casefold()
-                if status in {"cancelled", "canceled", "withdrawn", "rejected"}:
+                if not live_status(row.get("fbs_status")):
                     continue
                 if str(row.get("room") or "").casefold() != request.room.casefold():
                     continue

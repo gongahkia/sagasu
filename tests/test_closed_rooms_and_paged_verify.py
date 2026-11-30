@@ -188,13 +188,43 @@ class PagedVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["fbs_status"], "Pending Confirmation")
         reader.assert_awaited_once()
 
-    async def test_a_booking_on_the_first_page_needs_no_paged_read(self):
-        await self.show([row("BK-1", "11-Dec-2026 (Fri) 13:00 - 16:00 (3hrs)")], 14)
+    async def test_a_single_page_listing_needs_no_paged_read(self):
+        await self.show([row("BK-1", "11-Dec-2026 (Fri) 13:00 - 16:00 (3hrs)")], 1)
         reader = AsyncMock()
         with patch("sagasu.fbs_account.read_bookings", reader):
             result = await self.client._verify_booking(self.request)
         self.assertEqual(result["reference_number"], "BK-1")
         reader.assert_not_awaited()
+
+    async def test_a_first_page_match_still_requires_complete_unique_live_evidence(
+        self,
+    ):
+        slot = "11-Dec-2026 (Fri) 13:00 - 16:00 (3hrs)"
+        await self.show([row("BK-OLD", slot, status="Cancelled")], 12)
+        for rows, complete, expected in (
+            (
+                [row("BK-OLD", slot, status="Cancelled"), row("BK-NEW", slot)],
+                True,
+                "BK-NEW",
+            ),
+            ([row("BK-A", slot), row("BK-B", slot)], True, None),
+            ([row("BK-NEW", slot)], False, None),
+        ):
+            with self.subTest(complete=complete, expected=expected):
+                reader = AsyncMock(
+                    return_value={"bookings": rows, "complete": complete}
+                )
+                with (
+                    patch("sagasu.fbs_account.read_bookings", reader),
+                    patch.object(self.page, "wait_for_timeout", AsyncMock()),
+                ):
+                    if expected is None:
+                        with self.assertRaises(FBSError):
+                            await self.client._verify_booking(self.request)
+                    else:
+                        result = await self.client._verify_booking(self.request)
+                        self.assertEqual(result["reference_number"], expected)
+                self.assertGreater(reader.await_count, 0)
 
     async def test_paged_read_ignores_cancelled_and_needs_exactly_one_live_match(self):
         await self.show([row("BK-0", "01-Dec-2026 (Tue) 10:00 - 13:00 (3hrs)")], 12)
@@ -202,6 +232,17 @@ class PagedVerificationTests(unittest.IsolatedAsyncioTestCase):
         cases = {
             "cancelled one ignored": (
                 [row("BK-OLD", slot, status="Cancelled"), row("BK-NEW", slot)],
+                "BK-NEW",
+            ),
+            "pending cancellation ignored": (
+                [
+                    row("BK-OLD", slot, status="Pending Cancellation"),
+                    row("BK-NEW", slot),
+                ],
+                "BK-NEW",
+            ),
+            "unknown status ignored": (
+                [row("BK-X", slot, status="Unrecognized"), row("BK-NEW", slot)],
                 "BK-NEW",
             ),
             "another room ignored": (

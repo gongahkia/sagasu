@@ -35,6 +35,7 @@ SUMMARY_KEYS = {
     "fbs_status",
     "verification_fields",
     "verification_digest",
+    "original_verification_digest",
 }
 RESULT_KEYS = {
     "status",
@@ -69,6 +70,9 @@ def action_summary(kind, payload):
                 **payload["target"],
                 "verification_fields": payload["verification_fields"],
                 "verification_digest": payload["verification_digest"],
+                "original_verification_digest": payload.get(
+                    "original_verification_digest"
+                ),
             },
             SUMMARY_KEYS,
         )

@@ -1234,6 +1234,30 @@ class SubmittedAndNotAmendedTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result["safe_to_retry"], True)
         self.assertEqual(result["reference_number"], OLD)
 
+    async def test_different_values_do_not_prove_the_original_booking_is_unchanged(
+        self,
+    ):
+        for changed in ("A third purpose", None):
+            with self.subTest(purpose=changed):
+                result, _ = await run(
+                    payload(settled=True),
+                    [row(OLD)],
+                    {OLD: details(OLD, purpose=changed)},
+                )
+                self.assertEqual(result["state"], "unresolved")
+                self.assertIs(result["safe_to_retry"], False)
+
+    async def test_legacy_summary_without_original_digest_cannot_authorize_retry(self):
+        summary = amend_summary()
+        summary.pop("original_verification_digest", None)
+        result, _ = await run(
+            payload(summary, settled=True),
+            [row(OLD)],
+            {OLD: details(OLD, purpose=OLD_PURPOSE)},
+        )
+        self.assertEqual(result["state"], "unresolved")
+        self.assertIs(result["safe_to_retry"], False)
+
     async def test_not_amended_needs_every_condition(self):
         cases = {
             "not settled": (payload(settled=False), [row(OLD)], True),
