@@ -116,7 +116,7 @@ class RemoteAccess(LocalAdapter):
         return "REMOTE CONNECTION: you reach a private server over HTTPS with an API key; it stays signed in to one person's FBS account. " "Tools named below that are missing from your tool list are switched off for remote use. " + (
             "SMU SIGN-IN HAPPENS IN THIS CHAT. Sagasu signs in to SMU for the user with the email and password they saved on their own Sagasu sign-in page; you never see them. "
             "Never ask for, accept or repeat a password or code in chat. "
-            'When a result has a sign_in field, send the user sign_in.tell_user (it carries the number to enter in Microsoft Authenticator) and end your turn. When they reply (for example "done"), call wait_operation with the same operation_id. '
+            'When a result has a sign_in field, show the user sign_in.tell_user (it carries the number to enter in Microsoft Authenticator) and, in the same turn, keep calling wait_operation with the same operation_id: it returns as soon as they approve. Do not make them reply "done" unless your app cannot show a message before your turn ends. '
             "When an error has sign_in_url, give the user the link, do not open it yourself, and when they say they have finished, run their request again. "
             "When an error's next_tool is login, ask the user first: each login may send a request to their phone. On session_renewal_pending retry once. "
             if self.saved_sign_in
@@ -173,7 +173,7 @@ class RemoteAccess(LocalAdapter):
         }
         document["authentication"] = (
             [
-                "SMU sign-in happens in chat: when a session lapses, Sagasu signs in with the email and password the user saved on their own Sagasu page. When a result has a sign_in field, send the user sign_in.tell_user and end your turn; when they reply, call wait_operation with the same operation_id",
+                "SMU sign-in happens in chat: when a session lapses, Sagasu signs in with the email and password the user saved on their own Sagasu page. When a result has a sign_in field, show the user sign_in.tell_user and, in the same turn, keep calling wait_operation with the same operation_id until they approve; ask them to reply only if your app cannot show a message mid-turn",
                 "session_status verifies the saved session without credentials or phone requests",
                 "login signs in when the user asks (each call may send one request to their phone). It returns within about 25 seconds, with sign_in when there is a number to enter",
                 "sign_in_setup_needed, saved_password_rejected or sign_in_needs_page: give the user the sign_in_url (a one-time page for their SMU sign-in; do not open it yourself) and run their request again when they say they are done. Never ask for or accept a password in chat",
@@ -196,4 +196,4 @@ class RemoteAccess(LocalAdapter):
             document["submission_mode"] = "disabled"
             document["submission_tool"] = None
 
-    login_description = "Sign the user in to SMU with the email and password they saved on their Sagasu sign-in page, or confirm they are still signed in. Use it only when the user asks to sign in or try again. Each call may send a request to their phone. Returns within about 25 seconds: if the result has sign_in, send sign_in.tell_user to the user and end your turn; after they reply, call wait_operation with the operation_id. Never ask for or accept a password in chat. If it fails with sign_in_url, give the user that link and do not open it yourself."
+    login_description = "Sign the user in to SMU with the email and password they saved on their Sagasu sign-in page, or confirm they are still signed in. Use it only when the user asks to sign in or try again. Each call may send a request to their phone. Returns within about 25 seconds: if the result has sign_in, show sign_in.tell_user to the user and keep calling wait_operation with the operation_id in the same turn until they approve. Never ask for or accept a password in chat. If it fails with sign_in_url, give the user that link and do not open it yourself."

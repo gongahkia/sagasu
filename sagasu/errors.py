@@ -13,6 +13,11 @@ REASONS = {
         "Tell the user the booking was not changed. If they accept the penalty, they can amend it in FBS themselves.",
         None,
     ),
+    "amendment_rejected": (
+        "FBS refused the amendment when it was submitted and saved nothing. The booking is unchanged.",
+        "Tell the user the booking was not changed. Refresh amendment_options before another amendment_review; if FBS refuses again, they can edit it in FBS themselves.",
+        "amendment_options",
+    ),
     "cancellation_unavailable": (
         "FBS did not offer a cancellation Sagasu could verify. Nothing was submitted; the booking is unchanged.",
         "Refresh list_bookings and prepare a new cancellation_review for the exact reference. If it fails again, the user can cancel in FBS directly.",

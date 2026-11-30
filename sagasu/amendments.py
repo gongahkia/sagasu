@@ -43,6 +43,25 @@ from .room_plans import _free_intervals, _covers
 FIELDS = ("date", "start_time", "end_time", "purpose", "usage_type", "booking_usage")
 EDIT_PATH = "/modules/bigspace/bookingmanagement/edit.aspx"
 CONFIRM_TIMEOUT_MS = 45000
+# FBS's edit form, seen live on 23 Nov 2026: a required "Reason for Editing"
+# field, and after CONFIRM a message panel on the same page. A saved edit
+# cancels the old booking and shows the new one's reference number.
+REASON_FIELD = "#bookingFormControl1_Remarks_c1"
+PURPOSE_FIELD = "#bookingFormControl1_TextboxPurpose_c1"
+MESSAGE_PANEL = "#panel_MessagePanel"
+MESSAGE_LABEL = "#panel_MessageLabel"
+REPLACED_HINT = "#HintEdit"
+SAVED_REFERENCE = "#bookingFormControl1_ObjectNumber span.label"
+REFERENCE = re.compile(r"(?<![A-Za-z0-9-])[A-Z]{1,5}-[0-9]{8}-[0-9]{6}(?![A-Za-z0-9-])")
+OUTCOME_SECONDS = 5
+REASON_WORDS = {
+    "date": "date",
+    "start_time": "start time",
+    "end_time": "end time",
+    "purpose": "purpose",
+    "usage_type": "use type",
+    "booking_usage": "booking usage",
+}
 
 
 class AmendmentUnavailable(BookingUnavailable):
@@ -55,8 +74,45 @@ class AmendmentPenalty(AmendmentUnavailable):
     default_reason = "amendment_penalty"
 
 
+class AmendmentRejected(AmendmentUnavailable):
+    """FBS answered CONFIRM with an error and kept the booking as it was."""
+
+    default_reason = "amendment_rejected"
+
+
 class AmendmentOutcomeUnknown(BookingOutcomeUnknown):
     pass
+
+
+def live_status(status):
+    """Confirmed or still pending, but not on its way to being cancelled."""
+    status = " ".join(str(status or "").split()).casefold()
+    return status == "confirmed" or (
+        status.startswith("pending") and "cancel" not in status
+    )
+
+
+def edit_reason(changes):
+    """The text for FBS's required "Reason for Editing": what was changed."""
+    return "Changed " + ", ".join(
+        REASON_WORDS[field] for field in FIELDS if field in changes
+    )
+
+
+def utf16_length(text):
+    # An input's maxlength counts UTF-16 units, as FBS's form does.
+    return len(text.encode("utf-16-le")) // 2
+
+
+async def fill_within_limit(field, text, name):
+    limit = await field.get_attribute("maxlength")
+    if limit and limit.strip().isdigit() and utf16_length(text) > int(limit):
+        raise AmendmentUnavailable(
+            f"FBS accepts at most {int(limit)} characters for the {name}"
+        )
+    await field.fill(text)
+    if await field.input_value() != text:
+        raise AmendmentUnavailable(f"The native edit form did not keep the {name}")
 
 
 def canonical(key, value):
@@ -148,8 +204,12 @@ def prepare_amendment(options, changes, key, *, now=None):
         if field == "date":
             value = normalize_date(value)
         elif field == "purpose":
-            if len(value.strip()) > 200:
-                raise ValueError("The amended purpose must be 1–200 characters.")
+            limit = options.get("purpose_max_length")
+            limit = min(200, limit) if isinstance(limit, int) and limit > 0 else 200
+            if utf16_length(value.strip()) > limit:
+                raise ValueError(
+                    f"FBS holds at most {limit} characters for the purpose."
+                )
             value = value.strip()
         elif field in {"usage_type", "booking_usage"}:
             choices = options[
@@ -173,6 +233,9 @@ def prepare_amendment(options, changes, key, *, now=None):
     require_target(payload, now=now)
     payload["verification_fields"] = ",".join(sorted(changed))
     payload["verification_digest"] = verification_digest(key, changed)
+    payload["original_verification_digest"] = verification_digest(
+        key, {field: expected[field] for field in changed}
+    )
     return payload
 
 
@@ -288,9 +351,10 @@ async def edit_snapshot(frame, record, *, verify_original=True):
         const choices = suffix => {const e=el(suffix);return e?[...e.options].filter(o=>o.value&&!o.disabled).map(o=>o.text.trim()):null;};
         const editable = suffix => {const e=el(suffix);return !!(e&&e.getClientRects().length&&!e.disabled&&!e.readOnly);};
         const grid=el('GridCoBookers');
+        const purposeLimit=Number.parseInt(el('TextboxPurpose_c1')?.getAttribute('maxlength')??'',10);
         return {date:value('BookingDate_c1_textDate'),start:value('DropDownStartTime_c1'),end:value('DropDownEndTime_c1'),purpose:value('TextboxPurpose_c1'),
             usage_types:choices('DropDownUsageType_c1'),booking_usages:choices('DropDownSpaceBookingUsage_c1'),selected_usage_type:selected('DropDownUsageType_c1'),selected_booking_usage:selected('DropDownSpaceBookingUsage_c1'),estimated_credits:el('BookingCreditsDeducted_Label_c1')?.innerText.trim()??null,
-            editable:{date:!!(el('BookingDate_c1_textDate')?.getClientRects().length&&!el('BookingDate_c1_textDate').disabled),start_time:editable('DropDownStartTime_c1'),end_time:editable('DropDownEndTime_c1'),purpose:editable('TextboxPurpose_c1'),usage_type:editable('DropDownUsageType_c1'),booking_usage:editable('DropDownSpaceBookingUsage_c1')},
+            editable:{date:!!(el('BookingDate_c1_textDate')?.getClientRects().length&&!el('BookingDate_c1_textDate').disabled),start_time:editable('DropDownStartTime_c1'),end_time:editable('DropDownEndTime_c1'),purpose:editable('TextboxPurpose_c1'),usage_type:editable('DropDownUsageType_c1'),booking_usage:editable('DropDownSpaceBookingUsage_c1')},purpose_max_length:Number.isFinite(purposeLimit)&&purposeLimit>0?purposeLimit:null,
             participants:grid?{headers:[...grid.querySelectorAll('th')].map(e=>e.innerText.trim()),rows:[...grid.querySelectorAll('tr.row')].map(e=>[...e.cells].map(e=>e.innerText.trim())),summary:grid.innerText}:null};
     }""",
         "bookingFormControl1_",
@@ -347,10 +411,15 @@ async def edit_snapshot(frame, record, *, verify_original=True):
         "current": current,
         **choices,
         "supported_changes": [key for key in FIELDS if data["editable"][key]],
+        "purpose_max_length": (
+            data.get("purpose_max_length")
+            if type(data.get("purpose_max_length")) is int
+            else None
+        ),
         "room_change_supported": False,
         "participant_changes_supported": False,
         "source": "fbs_native_edit",
-        "reference_binding": "Exact My Bookings EDIT action from a complete listing with unique room/time/status identity. The edit form's room/date/times match that source; FBS EDIT omits the reference number.",
+        "reference_binding": "Exact My Bookings EDIT action from a complete listing with unique room/time/status identity. The edit form's room/date/times match that source and its notice names the reference it replaces. A saved FBS edit cancels that reference and issues a new one.",
         "submitted": False,
     }
 
@@ -540,8 +609,8 @@ async def prepare_native_amendment(client, payload):
     await select_edit_time(client, frame, "Start", target["date"], target["start_time"])
     await select_edit_time(client, frame, "End", target["date"], target["end_time"])
     if "purpose" in payload["changes"]:
-        await frame.locator("#bookingFormControl1_TextboxPurpose_c1").fill(
-            target["purpose"]
+        await fill_within_limit(
+            frame.locator(PURPOSE_FIELD), target["purpose"], "purpose"
         )
     for key, control in (
         ("usage_type", "DropDownUsageType_c1"),
@@ -555,6 +624,24 @@ async def prepare_native_amendment(client, payload):
     terms = frame.locator("#bookingFormControl1_TermsAndConditionsCheckbox_c1")
     if await terms.count() == 1 and await terms.is_enabled():
         await terms.check()
+    # FBS's form names the booking it will replace; it must be this one.
+    hint = frame.locator(REPLACED_HINT + ":visible")
+    if await hint.count() == 1:
+        named = REFERENCE.findall(await hint.inner_text())
+        if named and named != [payload["expected"]["reference_number"]]:
+            raise AmendmentUnavailable(
+                "FBS's edit form names a different booking reference"
+            )
+    # FBS requires a reason on its edit form and saves nothing without one.
+    reason = frame.locator(REASON_FIELD)
+    if await reason.count() == 1 and await reason.is_visible():
+        if not await reason.is_editable():
+            raise AmendmentUnavailable(
+                "FBS's 'Reason for Editing' field cannot be filled"
+            )
+        await fill_within_limit(
+            reason, edit_reason(payload["changes"]), "reason for editing"
+        )
     adapter = SimpleNamespace(
         search=SearchConfig(target["date"], target["start_time"], target["end_time"]),
         room=target["room"],
@@ -593,12 +680,127 @@ def observed_values(details):
     }
 
 
-def verify_amended(details, payload):
+async def edit_outcome(client):
+    """Read FBS's answer, allowing it a few seconds to appear."""
+    for _ in range(OUTCOME_SECONDS * 4):
+        outcome = await read_edit_outcome(client)
+        if outcome["state"] != "unknown":
+            return outcome
+        await client.page.wait_for_timeout(250)
+    return await read_edit_outcome(client)
+
+
+async def read_edit_outcome(client):
+    """What FBS's edit page says after CONFIRM: saved, refused, or unknown.
+
+    saved: the success panel, no CONFIRM left, and the saved booking's
+    reference number (a new one when FBS replaced the booking; the page then
+    still names the old reference it cancelled).
+    refused: the error panel on a form that still offers CONFIRM.
+    """
+    unknown = {"state": "unknown"}
+    frame = client.page.frame(name="frameContent")
+    if (
+        not frame
+        or not fbs_document_url(frame.url)
+        or urlsplit(frame.url).path.casefold() != EDIT_PATH
+    ):
+        return unknown
+    panel = frame.locator(MESSAGE_PANEL + ":visible")
+    if await panel.count() != 1:
+        return unknown
+    classes = set(((await panel.get_attribute("class")) or "").split())
+    confirm = await frame.locator("a#panel_UIButton2:visible").count()
+    if classes >= {"object-message", "error"} and "success" not in classes:
+        purpose = frame.locator(PURPOSE_FIELD)
+        if (
+            confirm != 1
+            or await purpose.count() != 1
+            or not await purpose.is_editable()
+        ):
+            return unknown
+        label = panel.locator(MESSAGE_LABEL)
+        text = (
+            " ".join((await label.inner_text()).split())
+            if await label.count() == 1
+            else ""
+        )
+        return {
+            "state": "refused",
+            "message": "".join(c for c in text if c.isprintable())[:200],
+        }
+    if classes >= {"object-message", "success"} and "error" not in classes:
+        saved = frame.locator(SAVED_REFERENCE + ":visible")
+        if confirm or await saved.count() != 1:
+            return unknown
+        reference = (await saved.inner_text()).strip()
+        if not REFERENCE.fullmatch(reference):
+            return unknown
+        hint = frame.locator(REPLACED_HINT + ":visible")
+        return {
+            "state": "saved",
+            "reference": reference,
+            "replaced": (
+                REFERENCE.findall(await hint.inner_text())
+                if await hint.count() == 1
+                else []
+            ),
+        }
+    return unknown
+
+
+async def nothing_saved(client, payload):
+    """FBS still shows the booking exactly as it was reviewed.
+
+    The listing must hold the reference once with its room, time and status,
+    no other live booking may hold the amended slot, and its details must
+    still show the original values of every field the amendment changed.
+    """
+    from .booking_details import read_booking_details
+    from .reconciliation import replacement_rows
+
+    expected, target = payload["expected"], payload["target"]
+    listing = await read_bookings(client)
+    rows = [
+        row
+        for row in listing["bookings"]
+        if row["reference_number"] == expected["reference_number"]
+    ]
+    if listing.get("complete") is not True or len(rows) != 1:
+        return False
+    try:
+        window = booking_window(rows[0])
+    except ValueError:
+        return False
+    if (
+        rows[0]["room"] != expected["room"]
+        or rows[0]["fbs_status"] != expected["fbs_status"]
+        or window != {key: expected[key] for key in ("date", "start_time", "end_time")}
+        or replacement_rows(listing, expected["reference_number"], target)
+    ):
+        return False
+    details = await read_booking_details(
+        client, expected["reference_number"], source="bookings", include_additional=True
+    )
+    observed = observed_values(details)
+    return (
+        details.get("reference_verified") is True
+        and details.get("reference_number") == expected["reference_number"]
+        and details.get("room") == expected["room"]
+        and all(
+            canonical(key, observed.get(key)) == canonical(key, expected.get(key))
+            for key in payload["changes"]
+        )
+    )
+
+
+def verify_amended(details, payload, reference=None):
     target, expected = payload["target"], payload["expected"]
     values = observed_values(details)
     return (
         details.get("reference_verified") is True
-        and details.get("reference_number") == expected["reference_number"]
+        and details.get("reference_number")
+        == (reference or expected["reference_number"])
         and details.get("room") == expected["room"]
         and all(
             values[key] == target[key] for key in ("date", "start_time", "end_time")
@@ -607,10 +809,7 @@ def verify_amended(details, payload):
             canonical(key, values.get(key)) == canonical(key, value)
             for key, value in payload["changes"].items()
         )
-        and (
-            details.get("fbs_status", "").casefold() == "confirmed"
-            or details.get("fbs_status", "").casefold().startswith("pending")
-        )
+        and live_status(details.get("fbs_status"))
     )
 
 
@@ -681,13 +880,41 @@ async def execute_amendment(
             current_frame = client.page.frame(name="frameContent")
             if current_frame:
                 await client._wait_for_idle(current_frame)
+            outcome = await edit_outcome(client)
+            original = payload["expected"]["reference_number"]
+            if outcome["state"] == "refused":
+                # FBS's own error on a form still waiting for CONFIRM. Keep
+                # its page in the failure capture before leaving it, and say
+                # "nothing saved" only if My Bookings agrees.
+                from .operation_diagnostics import capture_failure
+
+                rejected = AmendmentRejected(
+                    "FBS refused the amendment and saved nothing: "
+                    + (outcome["message"] or "no reason given")
+                )
+                await capture_failure(client, rejected)
+                if await nothing_saved(client, payload):
+                    attempted = False
+                    raise rejected
+                raise AmendmentOutcomeUnknown(
+                    "FBS showed an error after CONFIRM, but My Bookings no longer shows the booking as it was"
+                )
+            reference = original
+            if outcome["state"] == "saved" and outcome["reference"] != original:
+                # FBS replaced the booking. Follow the new reference only when
+                # the same page names the old one as the booking it cancelled.
+                if outcome["replaced"] != [original]:
+                    raise AmendmentOutcomeUnknown(
+                        "FBS saved a booking that it does not tie to the amended reference"
+                    )
+                reference = outcome["reference"]
             details = await read_booking_details(
                 client,
-                result["reference_number"],
+                reference,
                 source="bookings",
                 include_additional=True,
             )
-            if not verify_amended(details, payload):
+            if not verify_amended(details, payload, reference):
                 raise AmendmentOutcomeUnknown(
                     "The exact reference's amended fields could not be verified"
                 )
@@ -696,6 +923,10 @@ async def execute_amendment(
                 fbs_status=details["fbs_status"],
                 submitted=True,
             )
+            if reference != original:
+                result.update(
+                    reference_number=reference, replaced_reference_number=original
+                )
             checkpoint_verified(result)
             try:
                 result["receipt_png"] = await capture_booking_evidence(

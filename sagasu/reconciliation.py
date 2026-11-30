@@ -37,15 +37,34 @@ def evidence(
             "pending_confirmation": "The exact booking reference exists and still requires confirmation.",
             "cancelled": "The exact reference is marked cancelled in FBS.",
             "not_cancelled": "FBS still shows the exact reference unchanged well after the attempt, so the cancellation did not take effect. A new cancellation may be prepared.",
+            "not_amended": "FBS still shows the exact reference live, unchanged and without the amended values well after the attempt, so the amendment did not take effect. A new one may be prepared.",
             "not_approved": "FBS still lists the exact task unchanged and pending well after the attempt, so the approval or confirmation did not take effect. A new one may be prepared.",
             "approved": "The exact task is marked approved; booking confirmation is a separate status.",
-            "amended": "The exact booking reference shows the requested amended fields; inspect its actual FBS status for confirmation.",
+            "amended": "The booking shows the requested amended fields; inspect its actual FBS status for confirmation. When replaced_reference_number is set, FBS's edit cancelled that reference and reference_number is the amended booking.",
             "matching_booking_found": "A matching booking exists, but it cannot be attributed to the interrupted action without its reference. Do not submit another booking.",
             "not_found": "No matching record was found in the checked rows. Absence does not prove the action failed or a cancellation succeeded.",
             "unresolved": "The current records do not prove the action outcome. Inspect FBS before any retry.",
             "ambiguous": "Multiple records match. The interrupted action cannot be uniquely reconciled.",
         }[state],
     }
+
+
+def replacement_rows(listing, reference, summary):
+    """Live bookings, other than reference, in the amended room and time."""
+    wanted = identity("book", summary)
+    rows = []
+    from .amendments import live_status
+
+    for row in listing["bookings"]:
+        if row["reference_number"] == reference or not live_status(row["fbs_status"]):
+            continue
+        try:
+            window = booking_window(row)
+        except ValueError:
+            continue
+        if wanted and identity("book", {**row, **window}) == wanted:
+            rows.append(row)
+    return rows
 
 
 async def reconcile(client, payload):
@@ -124,32 +143,89 @@ async def reconcile(client, payload):
     status = row["fbs_status"]
     normalized = status.strip().casefold()
     if kind == "amend":
-        from .amendments import matches_digest, observed_values
+        from .amendments import live_status, matches_digest, observed_values
         from .booking_details import read_booking_details
 
+        target, replaced, live = known_ref, None, status
+        if re.fullmatch(r"cancell?ed", normalized):
+            # FBS's edit cancels the booking and saves a new one with a new
+            # reference (seen live 23 Nov 2026). Follow it only for an
+            # amendment that was submitted, and only when exactly one live
+            # booking holds the amended room and time.
+            replacements = replacement_rows(listing, known_ref, summary)
+            if (
+                payload.get("submitted") is not True
+                or listing.get("complete") is not True
+                or len(replacements) != 1
+            ):
+                return evidence(
+                    "unresolved",
+                    reference=known_ref,
+                    status=status,
+                    complete=listing["complete"],
+                )
+            target, replaced = replacements[0]["reference_number"], known_ref
+            live = replacements[0]["fbs_status"]
         details = await read_booking_details(
-            client, known_ref, source="bookings", include_additional=True
+            client, target, source="bookings", include_additional=True
+        )
+        shown = details.get("fbs_status")
+        shown = shown if isinstance(shown, str) and shown.strip() else None
+        key = payload.get("verification_key")
+        same_booking = (
+            details.get("reference_verified") is True
+            and details.get("reference_number") == target
+            and details.get("room") == summary.get("room")
         )
         if (
-            details.get("reference_verified") is True
-            and details.get("reference_number") == known_ref
-            and details.get("room") == summary.get("room")
+            same_booking
             and all(
-                details.get(key) == summary.get(key)
-                for key in ("date", "start_time", "end_time")
+                details.get(field) == summary.get(field)
+                for field in ("date", "start_time", "end_time")
             )
-            and isinstance(payload.get("verification_key"), bytes)
-            and matches_digest(
-                payload["verification_key"], summary, observed_values(details)
-            )
-            and (normalized == "confirmed" or normalized.startswith("pending"))
+            and isinstance(key, bytes)
+            and matches_digest(key, summary, observed_values(details))
+            and live_status(live)
+            and (shown is None or live_status(shown))
         ):
-            return evidence(
+            result = evidence(
                 "amended",
+                verified=True,
+                reference=target,
+                status=live,
+                complete=listing["complete"],
+            )
+            result["replaced_reference_number"] = replaced
+            return result
+        if (
+            replaced is None
+            and same_booking
+            and payload.get("settled") is True
+            and listing.get("complete") is True
+            and isinstance(summary.get("fbs_status"), str)
+            and normalized == " ".join(summary["fbs_status"].split()).casefold()
+            and live_status(normalized)
+            and not replacement_rows(listing, known_ref, summary)
+            and isinstance(key, bytes)
+            and matches_digest(
+                key,
+                {
+                    **summary,
+                    "verification_digest": summary.get("original_verification_digest"),
+                },
+                observed_values(details),
+            )
+        ):
+            # A saved FBS edit cancels the old reference at once. Still live,
+            # with its original changed-field values well after the attempt,
+            # it was not amended.
+            return evidence(
+                "not_amended",
                 verified=True,
                 reference=known_ref,
                 status=status,
-                complete=listing["complete"],
+                complete=True,
+                retry=True,
             )
         return evidence(
             "unresolved",
