@@ -196,7 +196,7 @@ The installer adds `/etc/ssh/sshd_config.d/60-sagasu.conf`, which reads these ke
 
 ### Apps that only support OAuth
 
-With `SAGASU_HTTP_OAUTH=on` (`sudo sagasu-ctl oauth on`), apps such as ChatGPT and Claude can connect with their OAuth sign-in instead of a header:
+With `SAGASU_HTTP_OAUTH=on` (`sudo sagasu-ctl oauth on`), apps such as ChatGPT, Claude and Meta Muse can connect with their OAuth sign-in instead of a header:
 
 1. In the app, add the URL `https://HOST/mcp` and choose OAuth. If it asks how to register, choose dynamic or automatic registration (DCR).
 2. The app opens this server's sign-in page. Paste the API key there once.
@@ -204,8 +204,8 @@ With `SAGASU_HTTP_OAUTH=on` (`sudo sagasu-ctl oauth on`), apps such as ChatGPT a
 
 How it is limited:
 
-- Codes are sent back only to redirect URIs on `SAGASU_OAUTH_REDIRECT_HOSTS` (by default chatgpt.com, claude.ai, claude.com and loopback). Registering any other redirect is refused.
-- PKCE is required. Access tokens last 1 hour; refresh tokens rotate and last 30 days; after 90 days the key must be entered again.
+- Codes are sent back only to redirect URIs on `SAGASU_OAUTH_REDIRECT_HOSTS` (by default chatgpt.com, claude.ai, claude.com, Meta Muse's agent.meta.ai and muse.ai, and loopback). Registering any other redirect is refused.
+- PKCE is required. Access tokens last 1 hour (30 days for Meta Muse, which is reported to drop a connection instead of refreshing; removing the key still ends them at once); refresh tokens rotate and last 30 days; after 90 days the key must be entered again.
 - Removing or replacing a key ends every token issued for it at once.
 - The server stores only SHA-256 digests of tokens, in `/var/lib/sagasu/oauth.sqlite3`. Presenting an already-used refresh token ends that whole sign-in.
 - Wrong keys on the sign-in page are limited to 10 per address and 50 overall in 10 minutes, and 5 per sign-in.
@@ -233,7 +233,7 @@ All in `/etc/sagasu/sagasu.env`. See `sagasu.env.example`.
 | `SAGASU_HTTP_ALLOWED_HOSTS` | Public host name(s) agents use, comma-separated. Each name also needs to be a site address in `/etc/caddy/Caddyfile`. |
 | `SAGASU_HTTP_KEYS` | `label:sha256hex`, comma-separated, 1–16 entries. A key also opens the SMU sign-in page at `/sign-in`. |
 | `SAGASU_HTTP_OAUTH` | `off` (default) or `on`: serve the OAuth sign-in for apps that cannot send a key header. |
-| `SAGASU_OAUTH_REDIRECT_HOSTS` | Hosts an OAuth app's redirect may use, comma-separated. Default `chatgpt.com,claude.ai,claude.com,localhost,127.0.0.1`. |
+| `SAGASU_OAUTH_REDIRECT_HOSTS` | Hosts an OAuth app's redirect may use, comma-separated. Default `chatgpt.com,claude.ai,claude.com,agent.meta.ai,muse.ai,localhost,127.0.0.1`. |
 | `SAGASU_HTTP_WRITES` | `off` (default) or `on`. `on` needs `SAGASU_MCP_CONFIRMATION=agent`. |
 | `SAGASU_SESSION_COOKIES` | `all` (default) or `fbs`: keep only cookies FBS receives in the saved session file. |
 

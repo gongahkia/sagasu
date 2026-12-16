@@ -51,7 +51,9 @@ SAGASU_READ_BACKEND=auto
 
 # Apps whose OAuth redirect may receive a sign-in code. Loopback serves desktop
 # and command-line clients on the same computer as the person signing in.
-DEFAULT_OAUTH_REDIRECT_HOSTS = "chatgpt.com,claude.ai,claude.com,localhost,127.0.0.1"
+DEFAULT_OAUTH_REDIRECT_HOSTS = (
+    "chatgpt.com,claude.ai,claude.com,agent.meta.ai,muse.ai,localhost,127.0.0.1"
+)
 KEY_LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 KEY_DIGEST = re.compile(r"[0-9a-f]{64}")
 HOST_NAME = re.compile(

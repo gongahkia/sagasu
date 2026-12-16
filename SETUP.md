@@ -353,7 +353,8 @@ hosting.
   claude mcp add --transport http sagasu https://HOST/mcp --header "Authorization: Bearer $(cat ~/sagasu-key)"
   ```
 
-- **Apps that only support OAuth** (ChatGPT, Claude.ai connectors): add the
+- **Apps that only support OAuth** (ChatGPT, Claude.ai connectors, Meta Muse
+  custom connectors): add the
   URL `https://HOST/mcp`, choose OAuth (dynamic or automatic registration if
   asked), and paste your key on the sign-in page the app opens. Only do this
   for a connection you started yourself.

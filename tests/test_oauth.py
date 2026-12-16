@@ -30,6 +30,7 @@ OTHER_KEY = "sagasu-other-key-" + "o" * 32
 OTHER_DIGEST = hashlib.sha256(OTHER_KEY.encode()).hexdigest()
 HOST = "sagasu.test"
 CHATGPT = "https://chatgpt.com/connector/oauth/abc123"
+MUSE = "https://agent.meta.ai/api/hatch/oauth/callback"
 
 
 def pkce():
@@ -49,6 +50,21 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(listener.oauth)
         self.assertIn("chatgpt.com", listener.oauth_redirect_hosts)
         self.assertIn("claude.ai", listener.oauth_redirect_hosts)
+        # Meta Muse's connector callback, on both of its reported hosts.
+        self.assertIn("agent.meta.ai", listener.oauth_redirect_hosts)
+        self.assertIn("muse.ai", listener.oauth_redirect_hosts)
+        self.assertTrue(redirect_allowed(MUSE, listener.oauth_redirect_hosts))
+        self.assertTrue(
+            redirect_allowed(
+                "https://muse.ai/api/hatch/oauth/callback",
+                listener.oauth_redirect_hosts,
+            )
+        )
+        self.assertFalse(
+            redirect_allowed(
+                "https://evil.agent.meta.ai/cb", listener.oauth_redirect_hosts
+            )
+        )
 
     def test_oauth_settings_are_validated(self):
         listener, _ = parse_remote_listener(
@@ -217,6 +233,48 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
             ).refresh_token
         self.assertIsNone(refresh)
         self.assertGreater(self.now - 1_000_000.0, 90 * 86400)
+
+    async def test_muse_access_tokens_outlast_the_hour_but_not_the_key(self):
+        keys = {DIGEST: "laptop"}
+        oauth = self.make(keys)
+        grant_id = oauth.store.add_grant(
+            "client-1", DIGEST, ["sagasu"], self.now, "Muse", "agent.meta.ai"
+        )
+        tokens = oauth._issue(grant_id, ["sagasu"], self.now, self.now, "agent.meta.ai")
+        self.assertEqual(tokens.expires_in, 30 * 86400)
+        self.now += 3601
+        self.assertEqual(oauth.verify(tokens.access_token), ("laptop", None))
+        self.now += 30 * 86400
+        self.assertEqual(oauth.verify(tokens.access_token), (None, "expired_token"))
+        # Removing the key ends a long token at once, as it does any other.
+        fresh = oauth._issue(grant_id, ["sagasu"], self.now, self.now, "agent.meta.ai")
+        keys.clear()
+        self.assertEqual(oauth.verify(fresh.access_token), (None, "key_removed"))
+
+    async def test_long_access_never_outlives_the_grant(self):
+        oauth = self.make({DIGEST: "laptop"})
+        created = self.now
+        grant_id = oauth.store.add_grant(
+            "client-1", DIGEST, ["sagasu"], created, "Muse", "muse.ai"
+        )
+        self.now = created + 80 * 86400
+        tokens = oauth._issue(grant_id, ["sagasu"], self.now, created, "muse.ai")
+        self.assertEqual(tokens.expires_in, 10 * 86400)
+
+    async def test_refreshing_keeps_the_apps_access_lifetime(self):
+        oauth = self.make({DIGEST: "laptop"})
+        client, tokens = await self.grant(oauth)
+        self.assertEqual(tokens.expires_in, 3600)
+        refresh = await oauth.load_refresh_token(client, tokens.refresh_token)
+        fresh = await oauth.exchange_refresh_token(client, refresh, refresh.scopes)
+        self.assertEqual(fresh.expires_in, 3600)
+        grant_id = oauth.store.add_grant(
+            "client-1", DIGEST, ["sagasu"], self.now, "Muse", "agent.meta.ai"
+        )
+        muse = oauth._issue(grant_id, ["sagasu"], self.now, self.now, "agent.meta.ai")
+        refresh = await oauth.load_refresh_token(client, muse.refresh_token)
+        again = await oauth.exchange_refresh_token(client, refresh, refresh.scopes)
+        self.assertEqual(again.expires_in, 30 * 86400)
 
     async def test_refresh_tokens_belong_to_their_app(self):
         oauth = self.make({DIGEST: "laptop"})
@@ -443,6 +501,7 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metadata["registration_endpoint"], f"https://{HOST}/register")
         self.assertEqual(metadata["code_challenge_methods_supported"], ["S256"])
         self.assertIn("none", metadata["token_endpoint_auth_methods_supported"])
+        self.assertEqual(metadata["scopes_supported"], ["sagasu", "offline_access"])
         # Other host names get nothing, even on the public paths.
         status, _, _ = await self.request(
             "GET",
@@ -727,6 +786,61 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(status, 200, body)
 
+    async def test_muse_signs_in_asking_for_offline_access(self):
+        _, client = await self.register(MUSE, client_name="Muse")
+        self.assertIn("client_id", client)
+        verifier, challenge = pkce()
+        _, page_url = await self.start_sign_in(
+            client["client_id"], challenge, MUSE, scope="offline_access"
+        )
+        request_id = parse_qs(urlsplit(page_url).query)["request"][0]
+        status, headers, _ = await self.request(
+            "POST",
+            "/oauth/sign-in",
+            form={"request": request_id, "key": KEY, "action": "allow"},
+            headers={"Origin": f"https://{HOST}"},
+        )
+        self.assertEqual(status, 303)
+        location = await self.through_desk(headers)
+        self.assertTrue(location.startswith(MUSE), location)
+        code = parse_qs(urlsplit(location).query)["code"][0]
+        status, _, body = await self.request(
+            "POST",
+            "/token",
+            form={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": MUSE,
+                "client_id": client["client_id"],
+                "code_verifier": verifier,
+            },
+        )
+        self.assertEqual(status, 200, body)
+        tokens = json.loads(body)
+        self.assertEqual(tokens["scope"], "sagasu offline_access")
+        self.assertEqual(tokens["expires_in"], 30 * 86400)
+        self.assertTrue(tokens["refresh_token"].startswith("sgr_"))
+        self.assertEqual(
+            (await self.mcp("tools/list", token=tokens["access_token"]))[0], 200
+        )
+        status, _, body = await self.request(
+            "POST",
+            "/token",
+            form={
+                "grant_type": "refresh_token",
+                "refresh_token": tokens["refresh_token"],
+                "client_id": client["client_id"],
+                "scope": "sagasu offline_access",
+            },
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["expires_in"], 30 * 86400)
+
+    async def test_other_apps_keep_hour_long_tokens(self):
+        _, tokens = await self.sign_in()
+        self.assertEqual(tokens["expires_in"], 3600)
+        self.assertEqual(tokens["scope"], "sagasu")
+
     async def test_refresh_and_revoke(self):
         client, tokens = await self.sign_in()
         status, _, body = await self.request(
@@ -941,6 +1055,8 @@ class OAuthOffTests(FlowTests):
         self.skipTest("needs OAuth on")
 
     test_registration_accepts_only_known_app_redirects = _skip
+    test_muse_signs_in_asking_for_offline_access = _skip
+    test_other_apps_keep_hour_long_tokens = _skip
     test_full_sign_in_then_calls_count_as_the_key = _skip
     test_the_sign_in_page_names_the_app_and_escapes_it = _skip
     test_wrong_keys_are_refused_and_limited = _skip
