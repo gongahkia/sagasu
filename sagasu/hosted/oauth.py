@@ -13,8 +13,11 @@ API key, with the same access and the same label in the log.
 
 Security choices:
 - Codes go back only to redirect URIs on configured hosts (by default the
-  ChatGPT and Claude callbacks, and loopback for apps on the same computer).
+  ChatGPT, Claude and Meta Muse callbacks, and loopback for apps on the same
+  computer).
 - PKCE (S256) is required by the SDK's handlers.
+- Apps that drop a connection instead of refreshing (Meta Muse) get access
+  tokens as long-lived as a refresh token; removing the key still ends them.
 - Only SHA-256 digests of tokens are stored. Refresh tokens rotate, and
   presenting a rotated one ends the whole grant.
 - The sign-in page limits wrong keys per client address and overall.
@@ -71,6 +74,10 @@ from mcp.shared.auth import (
 from ..observability import event
 
 SCOPE = "sagasu"
+# The standard request for lasting access. Every grant already gets a refresh
+# token; some apps (Meta Muse) only keep using one when this scope is offered
+# and granted, so it is advertised and echoed back. It adds no access.
+OFFLINE_SCOPE = "offline_access"
 SIGN_IN_PATH = "/oauth/sign-in"
 RESOURCE_METADATA_PATH = "/.well-known/oauth-protected-resource"
 AUTHORIZATION_METADATA_PATH = "/.well-known/oauth-authorization-server"
@@ -89,6 +96,12 @@ PUBLIC_PATHS = frozenset(
 )
 
 ACCESS_SECONDS = 3600
+# Apps reported to drop a connection when their first access token expires
+# instead of refreshing it: Meta Muse, by its redirect hosts. Their access tokens
+# last as long as a refresh token would. Each request still looks the token up
+# (verify), so removing the key or switching OAuth off still ends it at once.
+LONG_ACCESS_HOSTS = frozenset({"agent.meta.ai", "muse.ai"})
+LONG_ACCESS_SECONDS = 30 * 86400
 REFRESH_SECONDS = 30 * 86400
 # After this the person types the key again, however often the app refreshed.
 GRANT_SECONDS = 90 * 86400
@@ -199,7 +212,11 @@ class Client(OAuthClientInformationFull):
     def validate_scope(self, requested_scope):
         if requested_scope is None:
             return None
-        return [scope for scope in requested_scope.split() if scope == SCOPE]
+        return [
+            scope
+            for scope in requested_scope.split()
+            if scope in {SCOPE, OFFLINE_SCOPE}
+        ]
 
 
 class Code(AuthorizationCode):
@@ -274,7 +291,7 @@ class OAuthStore:
     def token(self, token_digest):
         row = self.db.execute(
             """SELECT t.kind, t.expires, g.grant_id, g.client_id, g.key_digest,
-                      g.scopes, g.created
+                      g.scopes, g.created, g.redirect_host
                FROM tokens t JOIN grants g ON g.grant_id = t.grant_id
                WHERE t.digest = ?""",
             (token_digest,),
@@ -285,6 +302,7 @@ class OAuthStore:
         found = dict(zip(keys, row[:5]))
         found["scopes"] = row[5].split() if row[5] else []
         found["grant_created"] = row[6]
+        found["redirect_host"] = row[7]
         return found
 
     def rotate(self, token_digest):
@@ -475,7 +493,7 @@ class SagasuOAuth:
             key=self.keys[code.key_digest],
             redirect_host=code.redirect_host,
         )
-        return self._issue(grant_id, code.scopes, now, now)
+        return self._issue(grant_id, code.scopes, now, now, code.redirect_host)
 
     async def load_refresh_token(self, client, refresh_token):
         found = self.store.token(digest(refresh_token))
@@ -513,7 +531,11 @@ class SagasuOAuth:
             raise TokenError("invalid_grant", "The refresh token was already used.")
         self.store.prune(self.clock())
         return self._issue(
-            found["grant_id"], scopes, self.clock(), found["grant_created"]
+            found["grant_id"],
+            scopes,
+            self.clock(),
+            found["grant_created"],
+            found["redirect_host"],
         )
 
     async def load_access_token(self, token):
@@ -536,10 +558,17 @@ class SagasuOAuth:
         if grant_id:
             self.store.end_grant(grant_id)
 
-    def _issue(self, grant_id, scopes, now, grant_created):
+    def _issue(self, grant_id, scopes, now, grant_created, redirect_host=None):
         access = "sgt_" + secrets.token_urlsafe(32)
         refresh = "sgr_" + secrets.token_urlsafe(32)
-        self.store.add_token(digest(access), grant_id, "access", now + ACCESS_SECONDS)
+        lifetime = (
+            LONG_ACCESS_SECONDS
+            if redirect_host in LONG_ACCESS_HOSTS
+            else ACCESS_SECONDS
+        )
+        # Never past the point where the person must type the key again.
+        access_expires = min(now + lifetime, grant_created + GRANT_SECONDS)
+        self.store.add_token(digest(access), grant_id, "access", access_expires)
         self.store.add_token(
             digest(refresh),
             grant_id,
@@ -548,7 +577,7 @@ class SagasuOAuth:
         )
         return OAuthToken(
             access_token=access,
-            expires_in=ACCESS_SECONDS,
+            expires_in=max(1, int(access_expires - now)),
             scope=" ".join(scopes) or None,
             refresh_token=refresh,
         )
@@ -666,9 +695,11 @@ class SagasuOAuth:
         code = secrets.token_urlsafe(32)
         self.codes[code] = Code(
             code=code,
-            # Without a requested scope the grant still carries the advertised
-            # one, so an app that names it when refreshing is not refused.
-            scopes=params.scopes or [SCOPE],
+            # The grant always carries the advertised scope, so an app that
+            # names it when refreshing is not refused; offline_access is kept
+            # when asked for, so an app that waits for it knows to refresh.
+            scopes=[SCOPE]
+            + ([OFFLINE_SCOPE] if OFFLINE_SCOPE in (params.scopes or []) else []),
             expires_at=now + CODE_SECONDS,
             client_id=continuation["client_id"],
             code_challenge=params.code_challenge,
@@ -761,7 +792,7 @@ class SagasuOAuth:
             if route.path not in {AUTHORIZATION_METADATA_PATH, "/revoke"}
         ]
         metadata = build_metadata(issuer, None, registration, revocation)
-        metadata.scopes_supported = [SCOPE]
+        metadata.scopes_supported = [SCOPE, OFFLINE_SCOPE]
         # Public apps (no client secret) are welcome; PKCE protects their codes.
         metadata.token_endpoint_auth_methods_supported = [
             "none",
